@@ -195,10 +195,26 @@ class EaModel(nn.Module):
         full_hidden = torch.cat([prompt_hidden_states, hidden_state_new[:,retrieve_indices][:,best_candidate,:accept_length + 1]],dim=1).to(device)
         target_logits = torch.cat([logits_before, logits[best_candidate, :accept_length + 1].to(device).float().unsqueeze(0)], dim=1).to(device)
         
+        prompt_len = input_ids.shape[1]
+        
+        # 基础 Shift (错位)
         shifted_input_tokens = input_tokens[:, 1:]
         shifted_full_hidden = full_hidden[:, :-1, :]
-        # target_logits 已经是筛选过的有效 logits，我们需要确认它的对齐方式
         shifted_target_logits = target_logits[:, 1:, :]
+
+        # 进一步切片：只保留 Assistant 部分 (从 First Accepted Token 开始训练)
+        # Shifted 序列中，Index i 对应原序列 Index i+1
+        # 我们需要从 Input = First Accepted Token (Index P) 开始
+        # 对应 Shifted Index = P - 1 = prompt_len - 1
+        
+        slice_start = max(0, prompt_len - 1)
+        shifted_input_tokens = shifted_input_tokens[:, slice_start:]
+        shifted_full_hidden = shifted_full_hidden[:, slice_start:]
+        shifted_target_logits = shifted_target_logits[:, slice_start:]
+        
+        # 如果切片后为空 (例如 prompt_len >= sequence_length，虽然理论上 accepted_len >=1 所以不会)
+        if shifted_input_tokens.shape[1] == 0:
+             return 0.0
 
         # 词表映射
         if self.has_vocab_mapping and self.draft_vocab_size < self.vocab_size:
