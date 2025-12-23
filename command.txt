@@ -11,7 +11,7 @@ python -m EAGLE.eagle.evaluation.gen_ea_answer_llama3chat \
 --ea-model-path model_weight/EAGLE3-DeepSeek-R1-Distill-LLaMA-8B/ \
 --base-model-path model_weight/DeepSeek-R1-Distill-Llama-8B/ \
 --use_eagle3 \
---model-id 0
+--model-id 0pip 
 
 outside:
 /mt_bench

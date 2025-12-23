@@ -168,6 +168,7 @@ class EaModel(nn.Module):
         # 训练模式
         self.ea_layer.train()
 
+        accepted_indices = retrieve_indices[best_candidate, :accept_length + 1] 
         accepted_tokens = candidates[best_candidate, :accept_length + 1] # 被选中的原始token id
         target_logits = logits[best_candidate, :accept_length + 1] # best candidate路径中的预测logits
 
@@ -195,7 +196,8 @@ class EaModel(nn.Module):
             
             with torch.no_grad():
                 # 检查 Base Model 的 Top-1 预测是否在 Draft 词表中
-                target_max_token = target_logits.argmax(dim=-1)  # [num_valid]
+                target_logits_answer = target_logits[:,-accept_length - 2:,:]
+                target_max_token = target_logits_answer.argmax(dim=-1)  # [num_valid]
                 valid_token_mask = t2d[target_max_token]  # [num_valid] 布尔值
 
                 # 只保留 Base Model 预测在 Draft 词表中的位置
@@ -211,8 +213,8 @@ class EaModel(nn.Module):
 
                 # 过滤数据：只保留有效位置
                 training_indices = torch.where(valid_for_training[0])[0]
-                target_logits_filtered = target_logits[:,training_indices]  # [num_train, vocab_size=128k]
-                target_logits = target_logits_filtered[..., t2d]
+                target_logits_filtered = target_logits_answer[:,training_indices]  # [num_train, vocab_size=128k]
+                target_logits_answer = target_logits_filtered[..., t2d]
         else:
             if target_logits.shape[-1] > self.draft_vocab_size:
                 target_logits = target_logits[..., :self.draft_vocab_size]
@@ -220,9 +222,15 @@ class EaModel(nn.Module):
         
         # 确保target_logits在正确设备和类型
         target_logits = target_logits.to(device).float()
-
+        target_logits_answer = target_logits_answer.to(device).float()
+        # hidden_states计算
         hidden_states_after = hidden_state_new[:,retrieve_indices][:,best_candidate,:accept_length + 1]
         full_hidden = torch.cat([prompt_hidden_states, hidden_states_after],dim=1)
+
+        input_indices = accepted_indices[:-1]
+        context_len = input_ids.shape[1]
+        num_valid = len(input_indices)
+
         # 这里开始训练
         total_loss = 0.0
         with torch.enable_grad():
@@ -240,19 +248,24 @@ class EaModel(nn.Module):
                 draft_hidden_out = layer_outputs
                 draft_logits = self.ea_layer.lm_head(self.ea_layer.norm(draft_hidden_out))
 
+                draft_logits_loss = draft_logits[:,-accept_length - 2:,:]
+
+                draft_logits = draft_logits_loss[:,training_indices] 
+                target_logits = target_logits_answer
                 # draft_logits[i] 预测 token[i+1]，所以draft_logits[context_len-1]预测第一个input_token
-                output_start = context_len - 1
-                output_end = context_len - 1 + num_valid
+                # output_start = context_len - 1
+                # output_end = context_len - 1 + num_valid
             
-                if output_end > draft_logits.shape[0]:
-                    output_end = draft_logits.shape[0]
-                    num_valid_actual = output_end - output_start
-                    if num_valid_actual <= 0:
-                        continue
-                    # 同步裁剪target_logits
-                    target_logits = target_logits[:num_valid_actual]
+                # if output_end > draft_logits.shape[0]:
+                #     output_end = draft_logits.shape[0]
+                #     num_valid_actual = output_end - output_start
+                #     if num_valid_actual <= 0:
+                #         continue
+                #     # 同步裁剪target_logits
+                #     target_logits = target_logits[:num_valid_actual]
                 
-                draft_logits = draft_logits[output_start:output_end]  # [num_valid, draft_vocab_size]
+                
+
 
                 # ========== 关键调试点 ==========
                 print(f"\n{'='*50}")
@@ -270,7 +283,7 @@ class EaModel(nn.Module):
                     
                     # 检查有多少预测是一致的
                     match_count = (draft_top1 == target_top1).sum().item()
-                    total_count = len(draft_top1)
+                    total_count = draft_top1.shape[1]
                     print(f"预测一致数: {match_count}/{total_count}")
                     
                     # 检查 logits 的数值范围
@@ -288,19 +301,17 @@ class EaModel(nn.Module):
                     min_vocab = min(draft_logits.shape[-1], target_logits.shape[-1])
                     draft_logits = draft_logits[..., :min_vocab]
                     target_logits = target_logits[..., :min_vocab]
+
+                loss_fn = torch.nn.SmoothL1Loss(reduction='none')
                 
-                min_len = min(draft_logits.shape[0], target_logits.shape[0])
+                # 直接比较 logits，不需要 temperature
+                loss_per_element = loss_fn(draft_logits, target_logits) # [num_valid, vocab_size]
                 
-                draft_logits = draft_logits[:min_len]
-                target_logits = target_logits[:min_len]
-                temp = self.adaptation_temperature
-                
-                log_p = F.log_softmax(draft_logits / temp, dim=-1)
-                q = F.softmax(target_logits / temp, dim=-1)
-                
-                kl_per_element = F.kl_div(log_p, q, reduction='none')  # [num_valid, vocab_size]
-                kl_per_token = kl_per_element.sum(dim=-1)  # [num_valid]
-                loss = kl_per_token.mean() * (temp ** 2)
+                # 在 vocab 维度上求平均或求和
+                loss_per_token = loss_per_element.mean(dim=-1) # [num_valid]
+                loss = loss_per_token.mean()
+                         
+     
                 
                 if torch.isnan(loss) or torch.isinf(loss):
                     print("Invalid loss")
@@ -600,7 +611,8 @@ class EaModel(nn.Module):
 
                     self.first_token_adapted = True
                     print("One time online adaptation completed!")
-
+                else:
+                    self.first_token_adapted = True
             with torch.no_grad():
                 input_ids, draft_tokens, retrieve_indices, tree_mask, tree_position_ids, new_token, hidden_state, sample_token = update_inference_inputs(
                     input_ids,
@@ -634,7 +646,7 @@ class EaModel(nn.Module):
 
         # print online info
         if use_adaptation and adaptation_info['adaptation_count'] > 0:
-                print(f"[Online Adaptation] loss={adaptation_info['losses'][0]:.4f}")
+            print(f"[Online Adaptation] loss={adaptation_info['losses'][0]:.4f}")
 
         if not log:
             return input_ids
